@@ -53,7 +53,11 @@ jobs:
       - name: Install deps
         run: pip install -r pipeline/requirements.txt
 
+      # Writes skipped=true and exits 0 when mfapi.in is down (a short probe, or
+      # five failed funds in a row), so every step after it is skipped and
+      # nothing is committed.
       - name: Backfill NAV gaps from mfapi
+        id: backfill
         run: |
           if [ "${{ inputs.check_only }}" = "true" ]; then
             python scripts/backfill_nav_gaps.py --check
@@ -62,50 +66,50 @@ jobs:
           fi
 
       - name: Recompute metrics from healed NAV
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python pipeline/compute_metrics.py
 
       - name: Recompute rankings
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python pipeline/compute_rankings.py
 
       - name: Rebuild peer analytics from healed NAV
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python scripts/build_analytics.py
 
       - name: Split fund data for serving
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python migrations/split-analytics/split_funds.py
 
       - name: Quarantine unverified NAV-derived values
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python scripts/quarantine_nav.py --apply
 
       - name: Synchronize shared analytics and verify parity
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: |
           python scripts/sync_analytics_to_shells.py
           python scripts/sync_analytics_to_shells.py --check
 
       - name: Rebuild rolling-alpha series
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python scripts/build_rolling_alpha.py
 
       - name: Rebuild category benchmarks from current NAV
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python scripts/build_category_median.py
 
       - name: Smoke test (validate data integrity)
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         run: python tests/smoke.py
 
       - name: Validate research contracts
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         uses: ./.github/actions/validate
 
       - name: Commit healed data
         id: commit
-        if: ${{ inputs.check_only != true }}
+        if: ${{ inputs.check_only != true && steps.backfill.outputs.skipped != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FF_REDO: ${{ inputs.redo || false }}

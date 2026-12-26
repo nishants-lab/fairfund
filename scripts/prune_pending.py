@@ -19,6 +19,7 @@ import json
 import os
 import sys
 from collections import Counter
+from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUNDS_JSON = os.path.join(ROOT, "src", "data", "funds.json")
@@ -32,6 +33,8 @@ FUND_ANALYTICS = os.path.join(ROOT, "src", "data", "fund_analytics.json")
 sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 from compute_rankings import recompute_rankings, update_category_metadata
 from config import is_excluded_by_name
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from market_date import ist_today
 
 # NAV-only benchmark series consumed by pipeline/detect_regimes.py. They are
 # not in the fund universe and must never be swept. Keep in sync with tests/smoke.py.
@@ -54,6 +57,70 @@ def get_fund_data_coverage(code):
 # so these must go; everything else in the file (analytics incl. rollingAlpha,
 # aum, expenseRatio, investInfo, management) is produced elsewhere and survives.
 HOLDINGS_DERIVED_KEYS = ("holdings", "stockMoves")
+
+# The holdings note a stub carries. "New" is only said while the fund really is
+# new: isYoung means under three years of history, and until 2026-12-26 every such
+# fund without holdings was called new, including ones launched in 2024 and 2025.
+DEBT_NOTE = ("This is a cash-equivalent debt fund; stock-level holdings are "
+             "not applicable and it is judged on cost, not portfolio.")
+NEW_FUND_NOTE = ("This fund is new; its monthly stock-level holdings are not "
+                 "yet available from the public Groww disclosure. It will fill "
+                 "in as the fund builds a track record.")
+NO_HOLDINGS_NOTE = ("Stock-level holdings for this fund are not available from the "
+                    "public Groww disclosure, so this page shows NAV-based figures only.")
+STUB_NOTES = (DEBT_NOTE, NEW_FUND_NOTE, NO_HOLDINGS_NOTE)
+NEW_FUND_DAYS = 183   # about six months from launch
+
+
+def stub_note(f, today=None):
+    """The note for a no_disclosure stub, from the fund's type and age.
+
+    A fund with no readable inception date keeps the new-fund note: stubs are only
+    written for young or debt funds, and a fund without a launch date is usually
+    one that has just been listed."""
+    if f.get("isDebt"):
+        return DEBT_NOTE
+    try:
+        start = date.fromisoformat(str(f.get("inceptionDate"))[:10])
+    except ValueError:
+        return NEW_FUND_NOTE
+    now = date.fromisoformat(today or ist_today())
+    return NEW_FUND_NOTE if (now - start).days < NEW_FUND_DAYS else NO_HOLDINGS_NOTE
+
+
+def _write_detail(fp, detail):
+    tmp_path = fp + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(detail, fh, separators=(",", ":"))
+        os.replace(tmp_path, fp)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def refresh_stub_note(f, today=None):
+    """Keep an existing stub's note true as the fund ages or is reclassified.
+
+    A stub is written once, when the fund first has no holdings; later runs see
+    coverage no_disclosure and leave the file alone, so a note written at launch
+    stayed forever. Only notes this script wrote are rewritten; a note from any
+    other writer is left as it is. Returns True when the file changed."""
+    fp = os.path.join(FUND_DATA_DIR, f"{f['code']}.json")
+    if not os.path.exists(fp):
+        return False
+    with open(fp, encoding="utf-8") as fh:
+        detail = json.load(fh)
+    meta = detail.get("holdingsMeta") if isinstance(detail, dict) else None
+    if not isinstance(meta, dict) or meta.get("coverage") != "no_disclosure" \
+            or meta.get("note") not in STUB_NOTES:
+        return False
+    note = stub_note(f, today)
+    if meta["note"] == note:
+        return False
+    meta["note"] = note
+    _write_detail(fp, detail)
+    return True
 
 
 def write_young_stub(f):
@@ -84,14 +151,7 @@ def write_young_stub(f):
         "holdingsMeta": {
             "coverage": "no_disclosure",
             "portfolioDate": None,
-            "note": (
-                "This is a cash-equivalent debt fund; stock-level holdings are "
-                "not applicable and it is judged on cost, not portfolio."
-                if f.get("isDebt")
-                else "This fund is new; its monthly stock-level holdings are not "
-                     "yet available from the public Groww disclosure. It will fill "
-                     "in as the fund builds a track record."
-            ),
+            "note": stub_note(f),
             "underlying": None,
             "count": 0,
         },
@@ -101,14 +161,7 @@ def write_young_stub(f):
         value = f.get(key)
         if value is not None or key not in stub:
             stub[key] = value
-    tmp_path = fp + ".tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(stub, fh, separators=(",", ":"))
-        os.replace(tmp_path, fp)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    _write_detail(fp, stub)
 
 
 def get_fund_data_aum(code):
@@ -135,6 +188,7 @@ def main():
     keep = []
     pruned_codes = []
     young_stubbed = []
+    notes_refreshed = []
     excluded_codes = []
     for f in data["funds"]:
         # Out of scope by the universe rule (e.g. debt index funds admitted before
@@ -161,6 +215,8 @@ def main():
             else:
                 pruned_codes.append(f["code"])
         else:
+            if cov == "no_disclosure" and refresh_stub_note(f):
+                notes_refreshed.append(f["code"])
             # Strip transient fields from index (they live in fund-data)
             f.pop("holdingsMeta", None)
             f.pop("holdings", None)
@@ -293,6 +349,8 @@ def main():
     with open(FUNDS_JSON, "w", encoding="utf-8") as f:
         json.dump(data, f, separators=(",", ":"))
 
+    if notes_refreshed:
+        print(f"  Updated the holdings note on {len(notes_refreshed)} no_disclosure stub(s): {notes_refreshed[:10]}{'...' if len(notes_refreshed) > 10 else ''}")
     if young_stubbed:
         print(f"  Kept {len(young_stubbed)} new fund(s) with no_disclosure stub (no holdings yet): {young_stubbed[:10]}{'...' if len(young_stubbed) > 10 else ''}")
     if excluded_codes:

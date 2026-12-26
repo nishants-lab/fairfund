@@ -15,6 +15,12 @@ Usage:
   python scripts/backfill_nav_gaps.py            # heal all files
   python scripts/backfill_nav_gaps.py --check    # dry-run: report holes, no writes
   python scripts/backfill_nav_gaps.py --code 120594   # single fund
+
+When mfapi.in is down the run stops early instead of waiting on every fund (on
+26 Dec 2026 a run hung for the whole 45-minute job limit). A short probe runs
+first, and the scan stops after MAX_CONSECUTIVE_FAILURES failed funds in a row.
+Either way it prints a warning, writes skipped=true to $GITHUB_OUTPUT so the
+workflow commits nothing, and exits 0; the next weekly run tries again.
 """
 import os, json, sys, time
 import urllib.request
@@ -32,17 +38,28 @@ ONE_CODE = None
 if "--code" in sys.argv:
     ONE_CODE = sys.argv[sys.argv.index("--code") + 1]
 
+# Outage handling. A fund costs up to ATTEMPTS * TIMEOUT_S plus backoff when mfapi
+# does not answer, so a full scan of about 1,000 funds could never finish.
+TIMEOUT_S = 20
+ATTEMPTS = 3
+PROBE_TIMEOUT_S = 15
+PROBE_ATTEMPTS = 2
+PROBE_FUNDS = 2                 # a probe passes if any of these answers
+MAX_CONSECUTIVE_FAILURES = 5
 
-def fetch_history(code, today=None):
+
+def fetch_history(code, today=None, timeout=TIMEOUT_S, attempts=ATTEMPTS):
     """Full NAV history from mfapi.in as {date_iso: nav}, with retries.
 
     Dates after `today` (default: the Indian market date) and malformed dates are
     dropped, so healing a hole can never append a future point."""
     today = today or ist_today()
-    for attempt in range(4):
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(1 * (2 ** (attempt - 1)))
         try:
             req = urllib.request.Request(f"{MFAPI}{code}", headers=H)
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 if r.status != 200:
                     raise RuntimeError(r.status)
                 data = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -62,8 +79,24 @@ def fetch_history(code, today=None):
             # Verified unit splits: source history in today's units, like the stored file.
             return correct_history(code, out)
         except Exception:
-            time.sleep(1 * (2 ** attempt))
+            continue
     return None
+
+
+def mfapi_reachable(codes, today=None):
+    """True when mfapi.in returns a history for at least one of `codes`."""
+    return any(fetch_history(code, today, timeout=PROBE_TIMEOUT_S, attempts=PROBE_ATTEMPTS)
+               is not None for code in codes[:PROBE_FUNDS])
+
+
+def skip_run(reason):
+    """Stop without healing: warn, tell the workflow to commit nothing, exit 0."""
+    print(f"::warning::mfapi.in {reason}; skipping the NAV heal. The next weekly run retries.")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write("skipped=true\n")
+    sys.exit(0)
 
 
 def main():
@@ -77,7 +110,11 @@ def main():
     if ONE_CODE:
         files = [f"{ONE_CODE}.json"]
 
+    if not mfapi_reachable([fn[:-5] for fn in files], today):
+        skip_run("is not answering")
+
     scanned = healed = holes_filled = failed = 0
+    in_a_row = 0
     worst = []
     for i, fn in enumerate(files):
         path = os.path.join(NAV_DIR, fn)
@@ -96,7 +133,14 @@ def main():
         hist = fetch_history(code, today)
         if hist is None:
             failed += 1
+            in_a_row += 1
+            if in_a_row >= MAX_CONSECUTIVE_FAILURES:
+                # Files healed so far stay on the runner; the workflow commits
+                # nothing, so a half-finished heal is never published.
+                skip_run(f"stopped answering ({in_a_row} funds failed in a row "
+                         f"after {scanned} scanned)")
             continue
+        in_a_row = 0
 
         # dates mfapi has, at/after our earliest, that we are missing
         # fetch_history already bounds dates; re-checking here keeps the write
