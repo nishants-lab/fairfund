@@ -5,10 +5,24 @@ on:
     # Sunday 1:00 PM IST = 07:30 UTC
     - cron: "30 7 * * 0"
   workflow_dispatch:
+    inputs:
+      redo:
+        description: Set by scripts/ci/push_main.sh when it restarts a run
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   actions: write   # dispatch deploy.yml after committing
+
+concurrency:
+  # One run of this workflow at a time; a queued run waits instead of cancelling
+  # the running one. Each data writer has its own group: GitHub keeps one queued
+  # run per group, so in a shared group a scheduled run of one workflow could
+  # silently cancel a queued redo of another. Pushes from different workflows
+  # are made safe by scripts/ci/push_main.sh instead.
+  group: weekly-analytics
+  cancel-in-progress: false
 
 jobs:
   rebuild-analytics:
@@ -56,6 +70,9 @@ jobs:
         uses: ./.github/actions/validate
 
       - name: Commit updated analytics
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FF_REDO: ${{ inputs.redo || false }}
         run: |
           git config user.name fairfund-bot
           git config user.email 52659071+nishants-lab@users.noreply.github.com
@@ -64,7 +81,7 @@ jobs:
             echo "No analytics changes"
           else
             git commit -m "data: weekly analytics rebuild $(date +%Y-%m-%d)"
-            git push
+            bash scripts/ci/push_main.sh weekly-analytics.yml
           fi
 
       # The site is served from GitHub Actions artifacts (Pages build_type

@@ -11,8 +11,12 @@ permissions:
   id-token: write
 
 concurrency:
+  # One deploy at a time, and a running one is never cancelled: a cancel could
+  # also stop a refresh's deploy job in the same group. GitHub keeps one queued
+  # deploy per group; when a refresh's older build replaces a queued run here,
+  # the refresh deploys main again afterwards ("Redeploy if main moved on").
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:

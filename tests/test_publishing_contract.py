@@ -19,7 +19,7 @@ class PublishingContractTests(unittest.TestCase):
                 name, body = jobs[i:i + 2]
                 # Artifact-only deploy jobs depend on gated build jobs. Data writers
                 # push commits/PRs, so must validate before that first publication.
-                operations = [m.start() for m in re.finditer(r'git push|actions/upload-pages-artifact@|peaceiris/actions-gh-pages@', body)]
+                operations = [m.start() for m in re.finditer(r'git push|scripts/ci/push_main\.sh|actions/upload-pages-artifact@|peaceiris/actions-gh-pages@', body)]
                 if not operations:
                     continue
                 gate = body.find('uses: ./.github/actions/validate')
@@ -96,7 +96,7 @@ class PublishingContractTests(unittest.TestCase):
         monthly = bodies['monthly-holdings']
         self.assertIn('changed: ${{ steps.commit-holdings.outputs.changed }}', monthly)
         self.assertIn('id: commit-holdings', monthly)
-        push = monthly.index('git push')
+        push = monthly.index('bash scripts/ci/push_main.sh')
         self.assertLess(push, monthly.index('echo "changed=true" >> "$GITHUB_OUTPUT"'))
         build = monthly.index('npm run build')
         upload = monthly.index('actions/upload-pages-artifact@')

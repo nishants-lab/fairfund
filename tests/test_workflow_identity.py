@@ -57,7 +57,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         weekly = next(wf for wf in WORKFLOWS if wf.name == 'weekly-analytics.yml').read_text(encoding='utf-8')
         self.assertIn('gh workflow run deploy.yml', weekly)
         self.assertRegex(weekly, r'actions:\s*write')
-        self.assertLess(weekly.index('git push'), weekly.index('gh workflow run deploy.yml'),
+        self.assertLess(weekly.index('scripts/ci/push_main.sh'), weekly.index('gh workflow run deploy.yml'),
                         'deploy is dispatched after the analytics commit is pushed')
 
     def test_healed_nav_is_deployed_after_it_is_pushed(self):
@@ -65,7 +65,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         heal = next(wf for wf in WORKFLOWS if wf.name == 'heal-nav-gaps.yml').read_text(encoding='utf-8')
         self.assertRegex(heal, r'actions:\s*write')
         self.assertIn('echo "pushed=true" >> "$GITHUB_OUTPUT"', heal)
-        self.assertLess(heal.index('git push'), heal.index('gh workflow run deploy.yml'))
+        self.assertLess(heal.index('bash scripts/ci/push_main.sh'), heal.index('gh workflow run deploy.yml'))
         dispatch = heal[heal.index('- name: Deploy site'):]
         self.assertIn("steps.commit.outputs.pushed == 'true'", dispatch)
         self.assertNotIn('that push triggers deploy.yml', heal)
@@ -81,7 +81,7 @@ class WorkflowIdentityTests(unittest.TestCase):
                 self.assertEqual(runners, ['ubuntu-latest'])
                 self.assertRegex(text, r'schedule:')
                 self.assertRegex(text, r'contents:\s*read')
-                self.assertNotRegex(text, r'git push|git commit|deploy-pages|upload-pages-artifact|contents:\s*write')
+                self.assertNotRegex(text, r'git push|push_main\.sh|git commit|deploy-pages|upload-pages-artifact|contents:\s*write')
                 self.assertIn('npm run test:browser:built', text)
             else:
                 self.assertEqual(set(runners), {'ubuntu-26.04'}, wf.name)

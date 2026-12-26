@@ -5,21 +5,33 @@ name: Heal NAV Gaps
 # mfapi.in and inserts only the dates we are missing - existing values are
 # preserved, so it is idempotent. Runs weekly as a safety net and on demand.
 #
-# It commits and pushes to main, then dispatches deploy.yml. A push made with
-# GITHUB_TOKEN does not start deploy.yml on its own, so until 2026-11-13 healed
-# data waited for the next daily deploy.
+# It commits and pushes to main through scripts/ci/push_main.sh, then
+# dispatches deploy.yml. A push made with GITHUB_TOKEN does not start deploy.yml
+# on its own, so until 2026-11-13 healed data waited for the next daily deploy.
 
 on:
   schedule:
-    - cron: "0 4 * * 0"   # Sundays 04:00 UTC
+    # Sundays 16:00 UTC. Not 04:00: that sat inside the monthly holdings run
+    # (03:30 UTC, up to 2.5 hours), and on 20 Dec 2026 a late start put it on top
+    # of a refresh that pushed first, so its push was rejected.
+    - cron: "0 16 * * 0"
   workflow_dispatch:
     inputs:
       check_only:
         description: Dry-run - report holes without writing
         type: boolean
         default: false
+      redo:
+        description: Set by scripts/ci/push_main.sh when it restarts a run
+        type: boolean
+        default: false
 
 concurrency:
+  # One run of this workflow at a time; a queued run waits instead of cancelling
+  # the running one. Each data writer has its own group: GitHub keeps one queued
+  # run per group, so in a shared group a scheduled run of one workflow could
+  # silently cancel a queued redo of another. Pushes from different workflows
+  # are made safe by scripts/ci/push_main.sh instead.
   group: heal-nav
   cancel-in-progress: false
 
@@ -94,6 +106,9 @@ jobs:
       - name: Commit healed data
         id: commit
         if: ${{ inputs.check_only != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FF_REDO: ${{ inputs.redo || false }}
         run: |
           git config user.name fairfund-bot
           git config user.email 52659071+nishants-lab@users.noreply.github.com
@@ -102,7 +117,7 @@ jobs:
             echo "No gaps to heal"
           else
             git commit -m "data: heal NAV gaps $(date +%Y-%m-%d)"
-            git push
+            bash scripts/ci/push_main.sh heal-nav-gaps.yml
             echo "pushed=true" >> "$GITHUB_OUTPUT"
           fi
 

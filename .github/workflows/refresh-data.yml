@@ -17,20 +17,32 @@ on:
         description: Also run monthly holdings refresh
         type: boolean
         default: false
+      redo:
+        description: Set by scripts/ci/push_main.sh when it restarts a run
+        type: boolean
+        default: false
 
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  # One run of this workflow at a time; a queued run waits instead of cancelling
+  # the running one. Each data writer has its own group: GitHub keeps one queued
+  # run per group, so in a shared group a scheduled run of one workflow could
+  # silently cancel a queued redo of another. Pushes from different workflows
+  # are made safe by scripts/ci/push_main.sh instead.
+  group: refresh-data
+  cancel-in-progress: false
 
 permissions:
   contents: write
   pages: write
   id-token: write
+  actions: write   # push_main.sh restarts this workflow if its push conflicts
 
 jobs:
   daily-nav:
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    outputs:
+      built: ${{ steps.commit-data.outputs.built }}
     steps:
       - uses: actions/checkout@v7
 
@@ -139,6 +151,10 @@ jobs:
         uses: ./.github/actions/validate
 
       - name: Commit updated data
+        id: commit-data
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FF_REDO: ${{ inputs.redo || false }}
         run: |
           git config user.name fairfund-bot
           git config user.email 52659071+nishants-lab@users.noreply.github.com
@@ -147,8 +163,9 @@ jobs:
             echo "No data changes"
           else
             git commit -m "data: daily refresh $(date +%Y-%m-%d)"
-            git push
+            bash scripts/ci/push_main.sh refresh-data.yml -f full_refresh=${{ inputs.full_refresh || false }} -f run_monthly=${{ inputs.run_monthly || github.event.schedule == '30 3 6-31 * *' }}
           fi
+          echo "built=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Build site
         uses: actions/setup-node@v7
@@ -165,12 +182,31 @@ jobs:
   deploy-pages:
     needs: daily-nav
     runs-on: ubuntu-26.04
+    # Deploys queue behind deploy.yml instead of cancelling it or being cancelled.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+      # GitHub keeps one queued deploy per group, so a newer deploy.yml run can be
+      # replaced by this older build. If main moved past what this run built,
+      # deploy main again so the newest commit is what stays live.
+      - name: Redeploy if main moved on
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILT: ${{ needs.daily-nav.outputs.built }}
+        run: |
+          head=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
+          if [ "$head" = "$BUILT" ]; then
+            echo "Live build is main ($head)"
+          else
+            echo "main moved to $head after this run built $BUILT; deploying main again"
+            gh workflow run deploy.yml --repo "${{ github.repository }}" --ref main
+          fi
 
   monthly-holdings:
     if: github.event_name == 'workflow_dispatch' && inputs.run_monthly || github.event_name == 'schedule' && github.event.schedule == '30 3 6-31 * *'
@@ -179,6 +215,7 @@ jobs:
     needs: daily-nav
     outputs:
       changed: ${{ steps.commit-holdings.outputs.changed }}
+      built: ${{ steps.commit-holdings.outputs.built }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -265,6 +302,9 @@ jobs:
 
       - name: Commit holdings data
         id: commit-holdings
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FF_REDO: ${{ inputs.redo || false }}
         run: |
           git config user.name fairfund-bot
           git config user.email 52659071+nishants-lab@users.noreply.github.com
@@ -274,8 +314,9 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "data: monthly holdings refresh $(date +%Y-%m-%d)"
-            git push
+            bash scripts/ci/push_main.sh refresh-data.yml -f run_monthly=true
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "built=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
 
       # A push made with GITHUB_TOKEN does not start deploy.yml, so new holdings
@@ -301,6 +342,10 @@ jobs:
     needs: [deploy-pages, monthly-holdings]
     if: ${{ !cancelled() && needs.monthly-holdings.result == 'success' && needs.monthly-holdings.outputs.changed == 'true' }}
     runs-on: ubuntu-26.04
+    # Deploys queue behind deploy.yml instead of cancelling it or being cancelled.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -309,3 +354,15 @@ jobs:
         uses: actions/deploy-pages@v5
         with:
           artifact_name: github-pages-holdings
+      - name: Redeploy if main moved on
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILT: ${{ needs.monthly-holdings.outputs.built }}
+        run: |
+          head=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
+          if [ "$head" = "$BUILT" ]; then
+            echo "Live build is main ($head)"
+          else
+            echo "main moved to $head after this run built $BUILT; deploying main again"
+            gh workflow run deploy.yml --repo "${{ github.repository }}" --ref main
+          fi
