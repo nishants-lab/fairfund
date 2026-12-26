@@ -22,8 +22,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -149,24 +147,41 @@ class HealOutageTests(unittest.TestCase):
         self.assertTrue(all("2026-12-23" in self.read(c)["d"] for c in self.codes))
 
 
+WORKFLOW = ROOT / ".github" / "workflows" / "heal-nav-gaps.yml"
+
+
+def workflow_steps():
+    """(name, block) for each step of the heal job. Plain text parsing: the CI
+    runner has no PyYAML, and these steps are flat enough to split on '- name:'."""
+    text = WORKFLOW.read_text(encoding="utf-8").split("\n    steps:\n", 1)[1]
+    blocks = re.split(r"\n      - ", "\n" + text)
+    out = []
+    for block in blocks[1:]:
+        m = re.search(r"^(?:uses: \S+\n\s+)?name: (.+)$", block, re.M)
+        out.append((m.group(1).strip() if m else block.split("\n", 1)[0], block))
+    return out
+
+
 class HealWorkflowGateTests(unittest.TestCase):
     def test_every_step_after_the_heal_is_skipped_when_it_reports_skipped(self):
-        wf = yaml.safe_load((ROOT / ".github" / "workflows" / "heal-nav-gaps.yml").read_text(encoding="utf-8"))
-        steps = wf["jobs"]["heal"]["steps"]
-        names = [s.get("name") for s in steps]
+        steps = workflow_steps()
+        names = [n for n, _ in steps]
         at = names.index("Backfill NAV gaps from mfapi")
-        self.assertEqual(steps[at].get("id"), "backfill")
-        for step in steps[at + 1:]:
-            cond = step.get("if", "")
-            if step.get("name") == "Deploy site (dispatch deploy.yml)":
+        self.assertRegex(steps[at][1], r"\n\s+id: backfill\n")
+        after = steps[at + 1:]
+        self.assertGreaterEqual(len(after), 12)
+        for name, block in after:
+            cond = re.search(r"^\s+if: (.+)$", block, re.M)
+            self.assertIsNotNone(cond, name)
+            if name == "Deploy site (dispatch deploy.yml)":
                 # Runs only after a push, which a skipped run never makes.
-                self.assertIn("steps.commit.outputs.pushed == 'true'", cond)
+                self.assertIn("steps.commit.outputs.pushed == 'true'", cond.group(1))
                 continue
-            self.assertRegex(cond, re.escape("steps.backfill.outputs.skipped != 'true'"), step.get("name"))
+            self.assertIn("steps.backfill.outputs.skipped != 'true'", cond.group(1), name)
 
     def test_job_limit_still_bounds_a_slow_but_live_mfapi(self):
-        wf = yaml.safe_load((ROOT / ".github" / "workflows" / "heal-nav-gaps.yml").read_text(encoding="utf-8"))
-        self.assertLessEqual(wf["jobs"]["heal"]["timeout-minutes"], 45)
+        m = re.search(r"timeout-minutes: (\d+)", WORKFLOW.read_text(encoding="utf-8"))
+        self.assertLessEqual(int(m.group(1)), 45)
 
 
 if __name__ == "__main__":
